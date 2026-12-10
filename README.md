@@ -4,7 +4,7 @@
 
 Tested on an AS5402T running ADM 5.1.4. Built for ADM: it does not use `lsblk`, `smartctl` or any Synology API; it reads `/proc`, `/sys`, `/etc/nas.conf` and the Docker API.
 
-## Tools (12 read-only, +1 opt-in write)
+## Tools (22 read-only, +1 opt-in write)
 
 | Tool | What it returns |
 |---|---|
@@ -13,7 +13,10 @@ Tested on an AS5402T running ADM 5.1.4. Built for ADM: it does not use `lsblk`, 
 | `get_storage_usage` | Usage of the paths configured in `STORAGE_PATHS`, with the backing device and file system |
 | `get_raid_status` | Arrays from `/proc/mdstat`, missing members, rebuild progress and an alert on watched arrays |
 | `list_directory`, `search_files` | Names and metadata inside `FILE_ROOTS` (name search with result and time limits). **Never reads file contents.** |
-| `list_containers`, `list_compose_projects`, `inspect_container`, `get_container_logs`, `list_images`, `list_networks` | Docker state. `inspect_container` returns only the *names* of environment variables; `get_container_logs` masks typical secret patterns |
+| `list_containers`, `list_compose_projects`, `inspect_container`, `get_container_logs` | Container state, Compose stacks, detailed inspection (including configured resource limits, IP addresses and log driver, env variable *names* only) and secret-redacted logs |
+| `get_container_stats`, `list_container_stats`, `get_container_top` | Live resource usage per container or across all running containers in parallel (CPU %, RAM used/limit/%, network RX/TX, block I/O, PIDs) and running processes (`docker top`, command lines redacted) |
+| `list_images`, `inspect_image`, `list_networks`, `inspect_network` | Images (with detailed inspection, env *names* only) and networks (with connected containers and IPs) |
+| `list_volumes`, `inspect_volume`, `get_docker_info`, `get_docker_disk_usage`, `get_docker_events` | Docker volumes, daemon info, disk usage & reclaimable space (`docker system df`), and bounded recent daemon events (OOM, die, restart, health…). Require `VOLUMES=1`, `INFO=1`, `SYSTEM=1`, `EVENTS=1` on the read-only `docker-socket-proxy` (`POST=0`) |
 
 | `restart_container` | **Write mode only** (`ALLOW_WRITE=1`). Restarts one container whose exact name is in `WRITE_ALLOWLIST`; anything else is refused before it reaches Docker |
 
@@ -28,7 +31,7 @@ The data the MCP returns does not explain your architecture, and a model tends t
 - **No writes by default.** With the default configuration there are no tools that stop, start or delete anything.
 - **Isolated Docker socket.** Only the `docker-socket-proxy` containers mount it; the MCP talks to them over HTTP on `internal` networks. The read proxy always runs with `POST=0`.
 - **Mandatory authentication.** Bearer token (≥ 24 characters); the server will not start without it. Only `/health` is public.
-- **Confined paths.** `realpath` against `FILE_ROOTS`: no escaping with `..` or symlinks. Hidden by default: `#Recycle`, `@eaDir`, `@tmp` and anything starting with `.`, `@` or `#`.
+- **Confined paths & `.env` blocking.** `realpath` against `FILE_ROOTS`: no escaping with `..` or symlinks. File contents are never read, and `.env*` / `*.env` files are strictly blocked from path resolution, directory listing, and search (even via symlinks). Hidden by default: `#Recycle`, `@eaDir`, `@tmp` and anything starting with `.`, `@` or `#`.
 - **Hardened container.** Non-root user, read-only filesystem, `cap_drop: ALL`, `no-new-privileges`.
 - **What NOT to mount.** Do not expose `/volume1/Docker` or folders containing `.env` files, databases or keys. An empty folder is used to measure `volume1`.
 - **Do not publish it to the internet.** Use it on the LAN or over a VPN (Tailscale, WireGuard). If you put it behind a reverse proxy, keep the token.
@@ -47,6 +50,27 @@ ALLOW_WRITE=1
 WRITE_ALLOWLIST=sonarr,radarr,lazylibrarian
 DOCKER_WRITE_HOST=http://docker-socket-proxy-write:2375
 docker compose --profile write up -d --build
+```
+
+## Architecture
+
+The package is split by domain with shared configuration and security guards:
+
+```text
+src/adm_mcp/
+├── server.py         # FastMCP server wiring, tool registration & instructions
+├── config.py         # Environment config & fail-fast write-mode validation
+├── security.py       # Validators, secret redaction, .env* blocking & BearerAuth
+├── formatting.py     # Byte formatting & safe system file reading
+├── adm/              # Asustor NAS (ADM) domain
+│   ├── system.py     # /etc/nas.conf, /proc/cpuinfo, /proc/meminfo, uptime/load
+│   ├── storage.py    # /sys/block disks, mounts, statvfs, /proc/mdstat RAID
+│   └── files.py      # Confined directory listing & name search (no file contents)
+└── docker/           # Docker Engine domain (via docker-socket-proxy)
+    ├── client.py     # Isolated GET & opt-in POST HTTP client
+    ├── containers.py # List, inspect, live stats, top, logs & allowlisted restart
+    ├── resources.py  # Images, networks & volumes
+    └── system.py     # Daemon info, disk usage (system df) & bounded events
 ```
 
 ## Deployment
@@ -101,7 +125,10 @@ The tests include real `/proc/mdstat` output from a degraded RAID1 volume.
 ## Changelog
 
 ### Unreleased
-- Opt-in write mode: `restart_container` (allowlist, separate `POST=1` proxy under the `write` compose profile, fail-fast config validation). Disabled by default; the default behaviour and the 12 read-only tools are unchanged.
+- Modular package architecture separating Asustor ADM (`adm_mcp/adm/`) and Docker (`adm_mcp/docker/`) domains alongside shared `config.py`, `security.py`, and `formatting.py`, plus `pyproject.toml` and `python -m adm_mcp`.
+- Strict `.env*` / `*.env` blocking across `safe_path`, `list_directory`, and `search_files` (including symlinks and `find` pruning).
+- Expanded read-only Docker monitoring (10 new tools, 22 read-only total): `get_container_stats`, `list_container_stats` (parallel across running containers), `get_container_top`, `inspect_image`, `inspect_network`, `list_volumes`, `inspect_volume`, `get_docker_info`, `get_docker_disk_usage` (`docker system df`), and `get_docker_events`; `inspect_container` now also reports configured resource limits, IP addresses and log driver. `compose.yaml` enables `VOLUMES=1`, `SYSTEM=1`, `INFO=1`, `EVENTS=1` on the read-only `docker-socket-proxy` (`POST=0`).
+- Opt-in write mode: `restart_container` (allowlist, separate `POST=1` proxy under the `write` compose profile, fail-fast config validation). Disabled by default.
 
 ### 0.3.0
 - **Breaking:** tools renamed to a consistent `verb_noun` scheme: `get_system_overview` → `get_system_info`, `get_disks` → `list_disks`, `list_files` → `list_directory`, `docker_ps` → `list_containers`, `docker_projects` → `list_compose_projects`, `docker_inspect` → `inspect_container`, `docker_logs` → `get_container_logs`, `docker_images` → `list_images`, `docker_networks` → `list_networks`. The server name is now `asustor-adm-mcp`.
