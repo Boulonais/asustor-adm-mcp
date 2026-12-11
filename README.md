@@ -1,5 +1,7 @@
 # asustor-adm-mcp
 
+Fork from https://github.com/varossoft/asustor-adm-mcp/
+
 **Read-only by default** [MCP](https://modelcontextprotocol.io) server for Asustor NAS (ADM 5.x). It lets an assistant (Claude Desktop, Claude Code, Cursor…) query the NAS state without you having to paste command output by hand. An optional, opt-in write mode adds a single action (`restart_container`) limited to an allowlist you define.
 
 Tested on an AS5402T running ADM 5.1.4. Built for ADM: it does not use `lsblk`, `smartctl` or any Synology API; it reads `/proc`, `/sys`, `/etc/nas.conf` and the Docker API.
