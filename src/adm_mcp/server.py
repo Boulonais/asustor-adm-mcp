@@ -2,83 +2,49 @@
 
 from __future__ import annotations
 
-import hmac
 import logging
 import os
 
 import uvicorn
 from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
-from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.responses import PlainTextResponse
 
-from . import core
+from . import config
+from .adm import ADM_TOOLS
+from .docker import DOCKER_READ_TOOLS, DOCKER_WRITE_TOOLS
+from .security import BearerAuth
 
 log = logging.getLogger("asustor-adm-mcp")
 
 # All four MCP hints, explicit booleans (required by e.g. the OpenAI directory).
-# Every tool only reads from the local NAS (/proc, /sys, allowed roots, and GET
-# requests to the docker-socket-proxy), so one shared constant fits all of them.
+# Every default tool only reads from the local NAS (/proc, /sys, allowed roots,
+# and GET requests to the docker-socket-proxy), so one shared constant fits all.
 READ_ONLY = ToolAnnotations(
-    readOnlyHint=True,
-    destructiveHint=False,
-    idempotentHint=True,
-    openWorldHint=False,
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
 )
 
 # The only write action. Disruptive but not destructive: the container comes
 # back up. Same four explicit booleans as above.
 WRITE = ToolAnnotations(
-    readOnlyHint=False,
-    destructiveHint=False,
-    idempotentHint=False,
-    openWorldHint=False,
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=False,
 )
 
-TOOLS = [
-    core.get_system_info,
-    core.list_disks,
-    core.get_storage_usage,
-    core.get_raid_status,
-    core.list_directory,
-    core.search_files,
-    core.list_containers,
-    core.list_compose_projects,
-    core.inspect_container,
-    core.get_container_logs,
-    core.list_images,
-    core.list_networks,
-]
+TOOLS = [*ADM_TOOLS, *DOCKER_READ_TOOLS]
 
 # Registered only when ALLOW_WRITE=1 (see build_mcp).
-WRITE_TOOLS = [
-    core.restart_container,
-]
-
-
-class BearerAuth:
-    """ASGI middleware: requires `Authorization: Bearer <token>` (except /health)."""
-
-    def __init__(self, app, token: str):
-        self.app = app
-        self._expected = f"Bearer {token}".encode()
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and scope["path"] != "/health":
-            given = dict(scope["headers"]).get(b"authorization", b"")
-            if not hmac.compare_digest(given, self._expected):
-                resp = JSONResponse(
-                    {"error": "unauthorized"},
-                    status_code=401,
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-                await resp(scope, receive, send)
-                return
-        await self.app(scope, receive, send)
-
+WRITE_TOOLS = [*DOCKER_WRITE_TOOLS]
 
 BASE_INSTRUCTIONS = (
-    "Read-only queries for an Asustor NAS: system, disks, RAID, "
-    "space, files (names only) and Docker state. Modifies nothing."
+    "Read-only queries for an Asustor NAS (ADM) and Docker: system, disks, RAID, "
+    "space, files (names only, never contents or .env files) and Docker state/metrics. "
+    "Modifies nothing."
 )
 
 WRITE_INSTRUCTIONS = (
@@ -99,7 +65,8 @@ def build_instructions(notes: str = "", write: bool = False) -> str:
 
 
 def build_mcp(notes: str = "", write: bool | None = None) -> FastMCP:
-    write = core.cfg.write_enabled if write is None else write
+    """Assemble the FastMCP instance with ADM and Docker tools."""
+    write = config.cfg.write_enabled if write is None else write
     mcp = FastMCP("asustor-adm-mcp", instructions=build_instructions(notes, write))
     for fn in TOOLS:
         mcp.tool(annotations=READ_ONLY)(fn)
@@ -115,14 +82,16 @@ def build_mcp(notes: str = "", write: bool | None = None) -> FastMCP:
 
 
 def build_app(token: str, notes: str = ""):
+    """Build the authenticated ASGI application."""
     if len(token) < 24:
         raise SystemExit("MCP_TOKEN must be at least 24 characters long (openssl rand -hex 32)")
-    core.validate_write_config()
+    config.validate_write_config()
     mcp = build_mcp(notes)
     return BearerAuth(mcp.http_app(transport="streamable-http"), token)
 
 
 def main() -> None:
+    """CLI / container entry point."""
     logging.basicConfig(level=logging.INFO)
     app = build_app(os.getenv("MCP_TOKEN", ""), os.getenv("NAS_NOTES", ""))
     host = os.getenv("MCP_HOST", "0.0.0.0")
